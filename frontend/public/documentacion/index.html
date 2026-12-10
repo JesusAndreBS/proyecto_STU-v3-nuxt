@@ -1,0 +1,740 @@
+<!doctype html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Documentación · Sistema STU · Firmas Wacom STU-430</title>
+  <meta name="description" content="Documentación técnica completa del sistema de captura, cifrado, almacenamiento y verificación de firmas digitales con Wacom STU-430 para la Municipalidad de JLO.">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+
+<aside class="sidebar">
+  <div class="brand">
+    <div class="logo">STU</div>
+    <div>
+      <strong>Sistema de Firmas</strong>
+      <small>Wacom STU-430 · Municipalidad de JLO</small>
+    </div>
+  </div>
+
+  <nav>
+    <a href="#intro">Visión general</a>
+    <a href="#arquitectura">Arquitectura</a>
+    <a href="#estructura">Estructura del proyecto</a>
+
+    <div class="group">Frontend (Nuxt)</div>
+    <a class="sub" href="#composable">Composable useWacomSignature</a>
+    <a class="sub" href="#conexion">Conexión de la STU-430</a>
+    <a class="sub" href="#bienvenida">Pantalla de bienvenida</a>
+    <a class="sub" href="#captura">Captura en la STU</a>
+    <a class="sub" href="#simulacion">Simulación con mouse</a>
+    <a class="sub" href="#desencriptado">Desencriptado</a>
+    <a class="sub" href="#componente">Componente y página</a>
+
+    <div class="group">Backend (CodeIgniter 4)</div>
+    <a class="sub" href="#api">Endpoints de la API</a>
+    <a class="sub" href="#modelo">Modelo y validaciones</a>
+
+    <div class="group">Datos e infraestructura</div>
+    <a class="sub" href="#base-datos">Base de datos</a>
+    <a class="sub" href="#configuracion">Configuración (.env)</a>
+    <a class="sub" href="#flujos">Flujos completos</a>
+
+    <div class="group">Referencia</div>
+    <a href="#sdk-quirks">Particularidades del SDK Wacom</a>
+    <a href="#ejecutar">Cómo ejecutar</a>
+    <a href="#problemas">Solución de problemas</a>
+    <a href="#glosario">Glosario</a>
+  </nav>
+</aside>
+
+<main class="content">
+
+  <!-- ============================================================ -->
+  <section id="intro">
+    <div class="hero">
+      <h1>Sistema STU · Firmas Digitales</h1>
+      <p class="lead">
+        Documentación técnica del sistema de captura, cifrado, almacenamiento y verificación de
+        firmas manuscritas con la tableta Wacom STU-430, desarrollado para la Municipalidad de JLO.
+      </p>
+      <div class="meta">
+        <span class="badge">Nuxt 4 · Vue 3</span>
+        <span class="badge">CodeIgniter 4</span>
+        <span class="badge">MySQL 8</span>
+        <span class="badge">Docker</span>
+        <span class="badge">Wacom Signature SDK v3 (WebAssembly + WebHID)</span>
+      </div>
+    </div>
+
+    <p>
+      Este documento explica qué hace cada pieza del sistema, cómo se comunican, qué decisiones
+      de diseño se tomaron y qué comportamientos extraños tiene el SDK de Wacom que un futuro
+      programador debe conocer antes de tocar el código. La documentación vive en
+      <code>frontend/public/documentacion/</code> y se sirve como página estática en
+      <code>http://localhost:3000/documentacion/index.html</code>.
+    </p>
+
+    <div class="card toc-card">
+      <a href="#arquitectura">Arquitectura</a>
+      <a href="#estructura">Estructura del proyecto</a>
+      <a href="#composable">Composable useWacomSignature</a>
+      <a href="#conexion">Conexión de la STU-430</a>
+      <a href="#bienvenida">Pantalla de bienvenida</a>
+      <a href="#captura">Captura en la STU</a>
+      <a href="#simulacion">Simulación con mouse</a>
+      <a href="#desencriptado">Desencriptado</a>
+      <a href="#componente">Componente y página</a>
+      <a href="#api">Endpoints de la API</a>
+      <a href="#modelo">Modelo y validaciones</a>
+      <a href="#base-datos">Base de datos</a>
+      <a href="#configuracion">Configuración (.env)</a>
+      <a href="#flujos">Flujos completos</a>
+      <a href="#sdk-quirks">Particularidades del SDK Wacom</a>
+      <a href="#ejecutar">Cómo ejecutar</a>
+      <a href="#problemas">Solución de problemas</a>
+      <a href="#glosario">Glosario</a>
+    </div>
+  </section>
+
+  <!-- ============================================================ -->
+  <h2 id="arquitectura">Arquitectura</h2>
+
+  <p>
+    El sistema es una SPA (Nuxt/Vue) que captura la firma desde la tableta Wacom STU-430 a través
+    de <strong>WebHID</strong> (USB desde el navegador, sin drivers propietarios), la cifra con el
+    SDK Wacom y la envía a una API REST (CodeIgniter 4) que la persiste en MySQL.
+  </p>
+
+  <div class="flow">┌──────────────────────────────┐        USB / WebHID        ┌─────────────────────┐
+│  Navegador (Chrome / Edge)    │ ◄─────────────────────────► │  Wacom STU-430      │
+│                              │                             │  (pantalla LCD +    │
+│  Nuxt 4 + Vue 3              │                             │   lápiz)            │
+│  ├─ pages/index.vue          │                             └─────────────────────┘
+│  ├─ components/WacomSignature│
+│  └─ composables/useWacom...   │
+│       └─ Signature SDK v3    │
+│          (WebAssembly)       │
+└──────────────┬───────────────┘
+               │ HTTP / JSON  (localhost:8080)
+               ▼
+┌──────────────────────────────┐        SQL                  ┌─────────────────────┐
+│  API REST · CodeIgniter 4   │ ──────────────────────────► │  MySQL 8            │
+│  FirmasController            │ ◄────────────────────────── │  firmas_digitales   │
+└──────────────────────────────┘                             └─────────────────────┘</div>
+
+  <h3>Puertos y servicios</h3>
+  <table>
+    <thead><tr><th>Servicio</th><th>Puerto</th><th>Descripción</th></tr></thead>
+    <tbody>
+      <tr><td>Frontend (Nuxt)</td><td><code>3000</code></td><td>Interfaz de captura y verificación.</td></tr>
+      <tr><td>Backend (CodeIgniter 4)</td><td><code>8080</code></td><td>API REST <code>/api/firmas</code>.</td></tr>
+      <tr><td>MySQL 8</td><td><code>3306</code></td><td>Base de datos <code>firmas_wacom_db</code>.</td></tr>
+    </tbody>
+  </table>
+
+  <h3>Decisiones de diseño</h3>
+  <ul>
+    <li><strong>Todo en el navegador:</strong> el SDK Wacom corre como WebAssembly en el cliente; la tableta se maneja por WebHID sin instalar drivers.</li>
+    <li><strong>Doble cifrado:</strong> el SDK cifra los datos biométricos de la firma (AES con <code>setEncryptionPassword</code>) y el backend agrega un sello SHA-256 de integridad por fila.</li>
+    <li><strong>Datos incrustados en la firma:</strong> nombre, DNI y razón se insertan dentro del paquete cifrado de la firma (<code>setExtraData</code>), de modo que el código encriptado es autosuficiente.</li>
+    <li><strong>Modo simulación:</strong> un botón de prueba permite firmar con el mouse sin tableta, útil para desarrollo.</li>
+  </ul>
+
+  <!-- ============================================================ -->
+  <h2 id="estructura">Estructura del proyecto</h2>
+
+  <div class="tree">proyecto_STU/
+├── docker-compose.yml            # Servicios: MySQL + backend CodeIgniter
+├── database/
+│   └── init.sql                  # Esquema inicial (BD + tabla firmas_digitales)
+├── backend/                      # API REST · CodeIgniter 4
+│   ├── app/
+│   │   ├── Config/
+│   │   │   ├── Database.php      # Conexión MySQL
+│   │   │   ├── Routes.php        # Rutas de la API
+│   │   │   ├── Cors.php         # Orígenes permitidos
+│   │   │   └── Filters.php      # Filtros globales (CORS activo)
+│   │   ├── Controllers/Api/
+│   │   │   └── FirmasController.php
+│   │   └── Models/
+│   │       └── FirmaModel.php
+│   ├── .env                     # Credenciales de BD
+│   ├── composer.json
+│   ├── Dockerfile
+│   └── public/
+└── frontend/                     # SPA · Nuxt 4 + Vue 3
+    ├── app/
+    │   ├── app.vue               # &lt;NuxtPage /&gt;
+    │   ├── components/
+    │   │   └── WacomSignature.client.vue   # UI de captura / desencriptado
+    │   ├── composables/
+    │   │   └── useWacomSignature.ts        # Toda la lógica del SDK Wacom
+    │   └── pages/
+    │       └── index.vue                   # Página principal + apartado de firmas
+    ├── public/
+    │   ├── wacom/signature-sdk.wasm         # WASM del SDK (servido al navegador)
+    │   └── documentacion/                  # Esta documentación
+    ├── .env                       # Claves de licencia Wacom
+    ├── nuxt.config.ts
+    └── package.json</div>
+
+  <div class="callout">
+    <span class="title">Convención de nombres</span>
+    El código y los mensajes visibles están en español (captura, encriptado, desencriptado,
+    firmante, razón). Las claves de los objetos enviados a la API usan <code>snake_case</code>
+    (<code>nombre_firmante</code>, <code>codigo_encriptado</code>…), igual que las columnas de la BD.
+  </div>
+
+  <!-- ============================================================ -->
+  <h2>Frontend · Nuxt 4 + Vue 3</h2>
+
+  <p>
+    El frontend es una aplicación Nuxt 4 con una sola página
+    (<code>app/pages/index.vue</code>). Toda la lógica de la tableta vive en el composable
+    <code>app/composables/useWacomSignature.ts</code> y la interfaz en el componente
+    <code>app/components/WacomSignature.client.vue</code>. El sufijo <code>.client</code> es
+    obligatorio: el SDK de Wacom usa <code>document</code>, <code>navigator.hid</code> y
+    <code>CanvasRenderingContext2D</code>, que solo existen en el navegador (no en SSR).
+  </p>
+
+  <!-- ....................................................... -->
+  <h3 id="composable">Composable <code>useWacomSignature()</code></h3>
+
+  <p>
+    Es el corazón del frontend. Devuelve un objeto con estado reactivo y funciones:
+  </p>
+
+  <h4>Estado reactivo</h4>
+  <table>
+    <thead><tr><th>Nombre</th><th>Tipo</th><th>Uso</th></tr></thead>
+    <tbody>
+      <tr><td><code>status</code></td><td><code>string</code></td><td>Mensaje de estado mostrado en la barra superior ("SDK cargado", "Firme y pulse Aceptar…", etc.).</td></tr>
+      <tr><td><code>isReady</code></td><td><code>boolean</code></td><td>El WASM del SDK ya cargó.</td></tr>
+      <tr><td><code>isCapturing</code></td><td><code>boolean</code></td><td>Hay un diálogo de captura abierto (bloquea reconexiones).</td></tr>
+      <tr><td><code>needsFirstPermission</code></td><td><code>boolean</code></td><td>Chrome aún no tiene permiso USB guardado para la tableta.</td></tr>
+      <tr><td><code>errorMessage</code></td><td><code>string | null</code></td><td>Último error legible para el usuario.</td></tr>
+      <tr><td><code>deviceInfo</code></td><td><code>DeviceAboutInfo</code></td><td><code>{ conectado, modelo, serial, firmware, resolucionPantalla, areaFirma }</code>.</td></tr>
+    </tbody>
+  </table>
+
+  <h4>Funciones</h4>
+  <table>
+    <thead><tr><th>Función</th><th>Descripción</th></tr></thead>
+    <tbody>
+      <tr><td><code>initSdk()</code></td><td>Carga el WASM, oculta la marca de agua de evaluación, autoconecta la STU y suscribe eventos USB.</td></tr>
+      <tr><td><code>authorizeFirstTimeUSB()</code></td><td>Pide permiso USB por primera vez (debe ejecutarse desde un clic del usuario).</td></tr>
+      <tr><td><code>captureWithSTU(params)</code></td><td>Captura real en la tableta. Devuelve <code>CapturedSignaturePayload | null</code>.</td></tr>
+      <tr><td><code>captureWithMouseSimulation(params)</code></td><td>Captura de prueba con mouse; genera un código simulado con hash SHA-256.</td></tr>
+      <tr><td><code>decryptSignatureCode(code)</code></td><td>Extrae nombre/DNI/razón/imagen de un código encriptado (Wacom real o simulado) y verifica su integridad.</td></tr>
+    </tbody>
+  </table>
+
+  <h4>Tipos exportados</h4>
+<pre><code><span class="k">export interface</span> <span class="f">CapturedSignaturePayload</span> {
+  uuid: string
+  nombre_firmante: string
+  dni: string
+  razon: string
+  fecha_firma: string
+  dispositivo_info: string
+  codigo_encriptado: string   <span class="c">// paquete FSS cifrado en Base64</span>
+  imagen_base64: string       <span class="c">// PNG data URL</span>
+}
+
+<span class="k">export interface</span> <span class="f">DecryptedSignatureResult</span> {
+  integro: boolean
+  nombre: string
+  dni: string
+  razon: string
+  fecha: string
+  imagenBase64: string
+}</code></pre>
+
+  <!-- ....................................................... -->
+  <h3 id="conexion">Conexión de la STU-430 (WebHID)</h3>
+
+  <ol class="steps">
+    <li><strong>initSdk()</strong> carga el WASM:
+      <code>MainModuleFactory({ locateFile: p =&gt; p.endsWith('.wasm') ? '/wacom/signature-sdk.wasm' : p })</code>.
+      El archivo se sirve desde <code>public/wacom/signature-sdk.wasm</code>.</li>
+    <li><strong>autoConnectSTU()</strong> llama <code>sdk.STUDevice.getDevices()</code>: devuelve las tabletas ya autorizadas por el navegador sin mostrar ningún diálogo.
+      Si no hay ninguna, se muestra el botón "Vincular USB (1ra vez)".</li>
+    <li><strong>authorizeFirstTimeUSB()</strong> llama <code>sdk.STUDevice.requestDevices()</code>, que abre el selector de dispositivos USB de Chrome. Solo se necesita una vez por navegador/origen.</li>
+    <li><strong>readDeviceDetails(dispositivo)</strong> abre la tableta, lee información y dibuja la pantalla de bienvenida (ver abajo). Siempre se desconecta al final.</li>
+    <li>Se escuchan los eventos HID <code>connect</code> / <code>disconnect</code> para reconectar automáticamente al enchufar la tableta.</li>
+  </ol>
+
+  <div class="callout warn">
+    <span class="title">Solo navegadores con WebHID</span>
+    Chrome, Edge, Chromium y Opera. Firefox y Safari no implementan WebHID. Además el sitio debe
+    ser un contexto seguro: <code>http://localhost</code> o <code>https://</code>.
+  </div>
+
+  <div class="callout danger">
+    <span class="title">Nunca usar STUDevice.isConnected()</span>
+    El SDK v3 lo implementa llamando <code>device.opened()</code> como si fuera un método, pero en
+    WebHID <code>opened</code> es una propiedad booleana: lanza
+    <code>TypeError: Emval.toValue(...)[getStringOrSymbol(...)] is not a function</code>.
+    Para saber si hay conexión usa tu propio estado (una bandera tras un <code>connect()</code> exitoso).
+  </div>
+
+  <!-- ....................................................... -->
+  <h3 id="bienvenida">Pantalla de bienvenida</h3>
+
+  <p>
+    Al conectar la tableta se dibuja un mensaje de bienvenida en su pantalla LCD de 320×200:
+    "Bienvenido a la / Municipalidad de JLO / Registre su firma".
+    El dibujo se hace en un <code>&lt;canvas&gt;</code> HTML y se envía a la tableta como imagen:
+  </p>
+
+<pre><code><span class="c">// 1. Dibujar texto en un canvas del tamaño de la pantalla</span>
+ctx.fillText(<span class="s">'Bienvenido a la'</span>, screenWidth / 2, screenHeight * 0.36)
+
+<span class="c">// 2. Elegir el modo de codificación según la tableta</span>
+<span class="k">const</span> encodingFlag = sdk.ProtocolHelper.<span class="f">simulateEncodingFlag</span>(dev.getProductId(), cap.encodingFlag)
+
+<span class="c">// 3. Convertir a datos que la STU entiende (1-bit, 16-bit o 24-bit)</span>
+<span class="k">const</span> imageData = sdk.ProtocolHelper.<span class="f">resizeAndFlatten</span>(
+  canvas, 0, 0, screenWidth, screenHeight, screenWidth, screenHeight,
+  encodingMode, sdk.Scale.Scale_Stretch, <span class="s">'white'</span>, <span class="k">false</span>, <span class="k">false</span>
+)
+
+<span class="c">// 4. Enviar a la pantalla de la tableta</span>
+<span class="k">await</span> dev.setInkingMode(sdk.InkingMode.Off)
+<span class="k">await</span> dev.setClearScreen()
+<span class="k">await</span> dev.writeImage(encodingMode, imageData)
+<span class="k">await</span> dev.endImageData(sdk.EndImageDataFlag.Commit)
+imageData.delete()</code></pre>
+
+  <!-- ....................................................... -->
+  <h3 id="captura">Captura en la STU-430 (botón real)</h3>
+
+  <h4>Preparación</h4>
+  <ol class="steps">
+    <li>Se exige nombre y DNI en el formulario.</li>
+    <li>Se crea un <code>SigObj</code> con licencia y contraseña AES (<code>createSecureSigObj</code>).</li>
+    <li>Se incrustan los datos de la persona:
+      <code>sigObj.setExtraData('NOMBRE_COMPLETO' | 'DNI' | 'RAZON_DOCUMENTO' | 'FECHA_CAPTURA', ...)</code>.
+      También se pasan como <code>ExtraData</code> a <code>open()</code>.</li>
+    <li>Se crea un <code>Hash</code> SHA-256 con <code>nombre|dni|razon</code> (sello de los datos).</li>
+    <li>Se configura el diálogo (<code>Config</code>): fuentes, colores, línea de firma, fecha, botones.</li>
+  </ol>
+
+  <h4>Configuración del diálogo</h4>
+  <table>
+    <thead><tr><th>Propiedad</th><th>Valor</th><th>Por qué</th></tr></thead>
+    <tbody>
+      <tr><td><code>reason.fontSize / offsetX / offsetY</code></td><td>15 / 6 / 24</td><td>El DNI se lee completo y sin cortes en la pantalla de 320×200.</td></tr>
+      <tr><td><code>signatory.fontSize</code></td><td>15</td><td>El nombre debe verse nítido.</td></tr>
+      <tr><td><code>date.fontSize</code></td><td>11</td><td>Fecha + hora de captura (las dibuja el SDK).</td></tr>
+      <tr><td><code>strokeSize</code></td><td>3</td><td>Trazo más visible en la LCD monocroma.</td></tr>
+      <tr><td><code>fitMode</code></td><td><code>FIT_MODE.STU</code></td><td>Usa las dimensiones reales del dispositivo.</td></tr>
+      <tr><td><code>sessionID</code></td><td>aleatorio de 32 bits</td><td>Necesario: el SDK descarta trazos cuyo <code>sessionId</code> no coincida.</td></tr>
+      <tr><td><code>encryptSTU</code></td><td><code>false</code></td><td>La ruta cifrada USB del SDK falla con esta STU-430; la firma igual va cifrada con AES.</td></tr>
+    </tbody>
+  </table>
+
+  <h4>Botones Borrar / Cancelar / Aceptar</h4>
+  <p>
+    En el SDK v3, <code>Config.buttons</code> nace <strong>vacío</strong>: si no se agregan botones,
+    la STU no muestra ningún botón y no habría forma de terminar la firma. Cada botón se crea y se
+    conecta a una acción del diálogo:
+  </p>
+<pre><code><span class="k">const</span> addButton = (text, action) =&gt; {
+  <span class="k">const</span> button = <span class="k">new</span> sdk.Button()
+  button.text = text
+  button.onClick = () =&gt; dialog?.[action]()   <span class="c">// clear | cancel | accept</span>
+  capConfig.buttons.push_back(button)
+}
+addButton(<span class="s">'Borrar'</span>, <span class="s">'clear'</span>)
+addButton(<span class="s">'Cancelar'</span>, <span class="s">'cancel'</span>)
+addButton(<span class="s">'Aceptar'</span>, <span class="s">'accept'</span>)</code></pre>
+  <ul>
+    <li><strong>Borrar</strong> → <code>dialog.clear()</code>: limpia la pantalla y redibuja el fondo; se puede volver a firmar.</li>
+    <li><strong>Cancelar</strong> → <code>dialog.cancel()</code>: cierra el diálogo y resuelve con <code>null</code>.</li>
+    <li><strong>Aceptar</strong> → <code>dialog.accept()</code>: genera la firma cifrada en el <code>SigObj</code>, cierra y dispara el evento OK.</li>
+  </ul>
+
+  <h4>Al pulsar Aceptar</h4>
+  <ol class="steps">
+    <li>Se comprueba <code>sigObj.isCaptured()</code> (hay trazos).</li>
+    <li>Se obtiene el paquete cifrado: <code>await sigObj.getTextData(TextFormat.BASE64)</code>.
+      <span class="badge warn">Es una promesa: siempre hay que esperar</span></li>
+    <li>Se renderiza la imagen PNG: <code>await sigObj.renderBitmap(380, 170, 'image/png', 0.7, '#000000', '#FFFFFF', 0, 0, flags)</code>.</li>
+    <li>Se devuelve el payload completo (<code>CapturedSignaturePayload</code>).</li>
+  </ol>
+
+  <div class="callout">
+    <span class="title">Datos dentro de la firma</span>
+    El paquete cifrado contiene nombre, DNI y razón porque se inyectaron con
+    <code>setExtraData</code> antes de <code>generateSignature</code>. Al desencriptarlo se recuperan
+    con <code>getExtraData('NOMBRE_COMPLETO' | 'DNI' | 'RAZON_DOCUMENTO')</code>.
+  </div>
+
+  <!-- ....................................................... -->
+  <h3 id="simulacion">Simulación con mouse (botón de prueba)</h3>
+
+  <p>
+    Usa <code>SigCaptDialog</code> (diálogo en la página HTML, no en la tableta) con
+    <code>source.mouse/touch/pen = true</code>. Tras <code>open()</code> hay que llamar
+    <code>dialog.startCapture()</code> para empezar a escuchar los eventos del puntero
+    (en el flujo STU <em>no</em> se llama).
+  </p>
+
+  <p>
+    Como no hay hardware Wacom, el código "encriptado" se genera con
+    <code>buildSimulatedEncryptedCode()</code>: un sobre Base64 con el formato
+    <code>SIM_WACOM_V1:&lt;base64&gt;</code> cuyo contenido es
+    <code>{ p: { nombre, dni, razon, fecha, imagenBase64 }, h: SHA-256(payload) }</code>.
+    Al desencriptar se recalcula el hash: si no coincide, el código fue alterado y no se muestran datos.
+  </p>
+
+  <div class="callout warn">
+    <span class="title">Código de prueba identificable</span>
+    Los códigos simulados empiezan con <code>SIM_WACOM_V1:</code>, así el desencriptador sabe cuál es
+    cuál y puede distinguirlos de los de la tableta real.
+  </div>
+
+  <!-- ....................................................... -->
+  <h3 id="desencriptado">Desencriptado y verificación</h3>
+
+  <p>
+    El panel "Desencriptar y Verificar Código" acepta cualquier código encriptado (real o de prueba).
+  </p>
+  <ol class="steps">
+    <li>Se eliminan espacios y saltos de línea del código.</li>
+    <li>Si empieza con <code>SIM_WACOM_V1:</code> se decodifica el sobre simulado y se valida su hash.</li>
+    <li>Si es de la STU real: <code>await sigObj.setTextData(code)</code>.
+      <span class="badge danger">No usar setSigData con texto</span>
+      <code>setSigData</code> espera binario (<code>Uint8Array</code>); para el texto Base64 el inverso correcto de <code>getTextData</code> es <code>setTextData</code>.</li>
+    <li>Se comprueba la integridad probando SHA256, SHA512, SHA1 y MD5 hasta que alguno valide (<code>checkIntegrity</code>).</li>
+    <li>Se leen los datos incrustados con <code>getExtraData</code> / <code>getWho</code> / <code>getWhy</code> y se renderiza la imagen.</li>
+    <li>Adicionalmente se consulta el backend (<code>POST /api/firmas/verificar</code>): si el registro en BD fue alterado, su hash guardado ya no coincide y se marca como no íntegro.</li>
+  </ol>
+
+  <!-- ....................................................... -->
+  <h3 id="componente">Componente <code>WacomSignature</code> y página principal</h3>
+
+  <h4>WacomSignature.client.vue</h4>
+  <ul>
+    <li>Formulario: nombre, DNI y razón.</li>
+    <li>Barra de estado del dispositivo (conectado/desconectado, modelo, serial) y botón "Acerca de" con el modal de hardware.</li>
+    <li>Botones <strong>Capturar en Wacom STU-430</strong> (real) y <strong>Probar en Pantalla (Mouse)</strong> (simulación).</li>
+    <li>Replica visual del diálogo de la Wacom con la firma capturada.</li>
+    <li>Panel de desencriptado.</li>
+    <li>Eventos emitidos: <code>captured</code> (firma capturada) y <code>saved</code> (uuid guardado en BD).</li>
+    <li>Guarda automáticamente en el backend tras capturar y muestra el resultado (ID de MySQL + sello SHA-256).</li>
+    <li>Escucha <code>window.onerror</code> y <code>unhandledrejection</code> para mostrar la pila completa de errores en la caja roja.</li>
+  </ul>
+
+  <h4>pages/index.vue</h4>
+  <ul>
+    <li>Encabezado y layout general.</li>
+    <li>Incluye <code>&lt;WacomSignature @captured="addRecord" @saved="markSaved" /&gt;</code>.</li>
+    <li><strong>Apartado de Firmas:</strong> lista de las firmas capturadas en la sesión (nombre, razón, DNI, fecha, dispositivo, imagen). El botón "Guardar en BD" reintenta el envío y queda deshabilitado ("Guardado ✓") cuando la firma ya está en la base de datos. "Eliminar" solo la quita de la lista.</li>
+    <li>Al final del todo, un enlace a esta documentación.</li>
+  </ul>
+
+  <!-- ============================================================ -->
+  <h2>Backend · CodeIgniter 4</h2>
+
+  <h3 id="api">Endpoints de la API</h3>
+
+  <p>Base URL: <code>http://localhost:8080/api</code> · Rutas en <code>backend/app/Config/Routes.php</code>.</p>
+
+  <table>
+    <thead><tr><th>Método</th><th>Endpoint</th><th>Descripción</th><th>Cuerpo</th></tr></thead>
+    <tbody>
+      <tr><td><span class="badge ok">GET</span></td><td><code>/firmas</code></td><td>Lista todas las firmas (orden: id descendente).</td><td>—</td></tr>
+      <tr><td><span class="badge">POST</span></td><td><code>/firmas</code></td><td>Guarda una firma.</td><td>JSON con los campos de abajo.</td></tr>
+      <tr><td><span class="badge">POST</span></td><td><code>/firmas/verificar</code></td><td>Busca un código en BD y valida su sello.</td><td><code>{ codigo_encriptado }</code></td></tr>
+      <tr><td><span class="badge warn">OPTIONS</span></td><td><code>/firmas</code>, <code>/firmas/verificar</code></td><td>Preflight CORS.</td><td>—</td></tr>
+    </tbody>
+  </table>
+
+  <h4>POST /api/firmas · campos</h4>
+  <table>
+    <thead><tr><th>Campo</th><th>Obligatorio</th><th>Notas</th></tr></thead>
+    <tbody>
+      <tr><td><code>nombre_firmante</code></td><td>Sí</td><td>No vacío.</td></tr>
+      <tr><td><code>dni</code></td><td>Sí</td><td>No vacío.</td></tr>
+      <tr><td><code>codigo_encriptado</code></td><td>Sí</td><td>Paquete FSS en Base64 (o el simulado).</td></tr>
+      <tr><td><code>razon</code></td><td>No</td><td>Por defecto <code>Document approval</code>.</td></tr>
+      <tr><td><code>fecha_firma</code></td><td>No</td><td>Por defecto la fecha actual del servidor.</td></tr>
+      <tr><td><code>dispositivo_info</code></td><td>No</td><td>Por defecto <code>Wacom STU-430</code>.</td></tr>
+      <tr><td><code>imagen_base64</code></td><td>No</td><td>PNG en data URL.</td></tr>
+      <tr><td><code>uuid</code></td><td>No</td><td>Si falta se genera uno; es único en BD.</td></tr>
+    </tbody>
+  </table>
+
+  <p>Respuesta exitosa (<code>201 Created</code>):</p>
+<pre><code>{
+  <span class="s">"status"</span>: <span class="s">"ok"</span>,
+  <span class="s">"message"</span>: <span class="s">"Firma digital encriptada almacenada en MySQL"</span>,
+  <span class="s">"hash"</span>: <span class="s">"37a9f6de…"</span>,
+  <span class="s">"id"</span>: <span class="n">8</span>
+}</code></pre>
+
+  <p>Ejemplo con curl:</p>
+<pre><code>curl -X POST http://localhost:8080/api/firmas \
+  -H <span class="s">"Content-Type: application/json"</span> \
+  -d <span class="s">'{ "nombre_firmante": "Juan Pérez", "dni": "12345678",
+        "razon": "Aprobación de documento",
+        "codigo_encriptado": "BASE64…", "imagen_base64": "data:image/png;base64,…" }'</span></code></pre>
+
+  <h4>Errores comunes</h4>
+  <table>
+    <thead><tr><th>Código</th><th>Cuándo</th><th>Mensaje</th></tr></thead>
+    <tbody>
+      <tr><td>400</td><td>Falta nombre, DNI o código en el body.</td><td><code>Faltan campos obligatorios (nombre_firmante, dni o codigo_encriptado).</code></td></tr>
+      <tr><td>404</td><td>El código no existe en la BD al verificar.</td><td><code>El código encriptado no coincide con ninguna firma auténtica…</code></td></tr>
+      <tr><td>500</td><td>Error de MySQL (p. ej. <code>uuid</code> duplicado) o JSON inválido.</td><td>Mensaje con detalle de la excepción.</td></tr>
+    </tbody>
+  </table>
+
+  <h3 id="modelo">Controlador, modelo y validaciones</h3>
+
+  <h4>FirmasController</h4>
+  <ul>
+    <li>Agrega manualmente las cabeceras CORS (<code>Access-Control-Allow-Origin: http://localhost:3000</code>). Si cambias el puerto del frontend hay que actualizar <code>FirmasController::cors()</code> y <code>backend/app/Config/Cors.php</code>.</li>
+    <li><code>create()</code>: lee el JSON, valida campos obligatorios, calcula el sello y guarda.</li>
+    <li><code>verificar()</code>: busca por código, recalcula el sello y compara con <code>hash_equals</code> (comparación en tiempo constante contra ataques de temporización).</li>
+  </ul>
+
+  <h4>Sello de integridad</h4>
+<pre><code><span class="c">// Al guardar</span>
+$hashIntegridad = <span class="f">hash</span>(<span class="s">'sha256'</span>, $codigoEncript . <span class="s">'|'</span> . $dni . <span class="s">'|'</span> . $nombreFirmante);
+
+<span class="c">// Al verificar: mismo cálculo + comparación segura</span>
+$hashRecalculado = <span class="f">hash</span>(<span class="s">'sha256'</span>, $registro[<span class="s">'codigo_encriptado'</span>] . <span class="s">'|'</span> . $registro[<span class="s">'dni'</span>] . <span class="s">'|'</span> . $registro[<span class="s">'nombre_firmante'</span>]);
+$esIntegro = <span class="f">hash_equals</span>((string) $registro[<span class="s">'hash_integridad'</span>], $hashRecalculado);</code></pre>
+
+  <h4>FirmaModel</h4>
+  <p>
+    Modelo de CodeIgniter sobre la tabla <code>firmas_digitales</code>, con
+    <code>allowedFields</code> restringidos a las columnas válidas y retorno en forma de array.
+  </p>
+
+  <!-- ============================================================ -->
+  <h2 id="base-datos">Base de datos</h2>
+
+  <p>Esquema en <code>database/init.sql</code> (se ejecuta al crear el contenedor MySQL).</p>
+
+  <table>
+    <thead><tr><th>Columna</th><th>Tipo</th><th>Descripción</th></tr></thead>
+    <tbody>
+      <tr><td><code>id</code></td><td>INT PK AUTO_INCREMENT</td><td>Identificador interno.</td></tr>
+      <tr><td><code>uuid</code></td><td>VARCHAR(36) UNIQUE</td><td>UUID de la captura (evita duplicados).</td></tr>
+      <tr><td><code>nombre_firmante</code></td><td>VARCHAR(150)</td><td>Nombre de quien firma.</td></tr>
+      <tr><td><code>dni</code></td><td>VARCHAR(20)</td><td>Documento de identidad.</td></tr>
+      <tr><td><code>razon</code></td><td>VARCHAR(255)</td><td>Motivo de la firma.</td></tr>
+      <tr><td><code>fecha_firma</code></td><td>VARCHAR(100)</td><td>Fecha y hora de captura (texto legible).</td></tr>
+      <tr><td><code>dispositivo_info</code></td><td>VARCHAR(150)</td><td>Modelo y serial de la tableta (o "Simulador").</td></tr>
+      <tr><td><code>codigo_encriptado</code></td><td>LONGTEXT</td><td>Paquete cifrado de la firma (contiene nombre, DNI y razón).</td></tr>
+      <tr><td><code>imagen_base64</code></td><td>LONGTEXT</td><td>Imagen PNG de la firma en data URL.</td></tr>
+      <tr><td><code>hash_integridad</code></td><td>VARCHAR(64)</td><td>SHA-256 de <code>código|dni|nombre</code>.</td></tr>
+      <tr><td><code>created_at</code></td><td>TIMESTAMP</td><td>Fecha de inserción.</td></tr>
+    </tbody>
+  </table>
+
+  <div class="callout">
+    <span class="title">Límites de tamaño</span>
+    El frontend recorta los campos al tamaño de su columna (nombre 150, dni 20, razón 255,
+    fecha 100, dispositivo 150) antes de enviar, para evitar errores de MySQL por datos demasiado largos.
+  </div>
+
+  <!-- ============================================================ -->
+  <h2 id="configuracion">Configuración</h2>
+
+  <h3>frontend/.env</h3>
+<pre><code>NUXT_PUBLIC_WACOM_LICENSE_KEY=…      <span class="c"># clave pública de licencia Wacom</span>
+NUXT_PUBLIC_WACOM_LICENSE_SECRET=…   <span class="c"># secreto de licencia</span>
+NUXT_PUBLIC_WACOM_CRYPT_PASS=…       <span class="c"># contraseña AES de la firma</span></code></pre>
+  <p>
+    <code>nuxt.config.ts</code> las expone vía <code>runtimeConfig.public</code>
+    (<code>wacomLicenseKey</code>, <code>wacomLicenseSecret</code>, <code>wacomCryptPass</code>)
+    y se leen con <code>useRuntimeConfig()</code>.
+    <span class="badge warn">La contraseña AES debe ser la misma al capturar y al desencriptar</span>
+  </p>
+
+  <h3>backend/.env</h3>
+<pre><code>CI_ENVIRONMENT = development
+database.default.hostname = db_firmas
+database.default.database = firmas_wacom_db
+database.default.username = wacom_user
+database.default.password = wacom_password
+database.default.DBDriver = MySQLi
+database.default.port = 3306</code></pre>
+
+  <h3>docker-compose.yml</h3>
+  <ul>
+    <li><code>db_firmas</code> → MySQL 8 (puerto 3306), ejecuta <code>database/init.sql</code>.</li>
+    <li><code>backend_ci4</code> → CodeIgniter 4 (puerto 8080).</li>
+    <li>El frontend se ejecuta aparte con <code>npm run dev</code>.</li>
+  </ul>
+
+  <!-- ============================================================ -->
+  <h2 id="flujos">Flujos completos</h2>
+
+  <h3>1 · Captura real en la STU-430</h3>
+  <div class="flow">Usuario                    Navegador (Nuxt)                     SDK Wacom (WASM)              STU-430
+  │                              │                                    │                          │
+  │ escribe nombre/DNI/razón     │                                    │                          │
+  │ pulsa "Capturar en Wacom"   │                                    │                          │
+  ├─────────────────────────────►│ STUDevice.getDevices()             │                          │
+  │                              ├───────────────────────────────────►│                          │
+  │                              │                                    │ abre HID, lee capacidad  │
+  │                              │                                    ├─────────────────────────►│
+  │                              │                                    │                          │
+  │                              │ StuCaptDialog.open(sigObj, …)      │                          │
+  │                              ├───────────────────────────────────►│ dibuja el diálogo        │
+  │                              │                                    │ (nombre, DNI, fecha,     │
+  │                              │                                    │  botones)                │
+  │                              │                                    ├─────────────────────────►│
+  │ firma con el lápiz          │                                    │ ◄─────────────────────────┤
+  │ pulsa Aceptar/Borrar/Cancelar│                                   │                          │
+  ├─────────────────────────────►│                                    │ genera firma cifrada     │
+  │                              │                                    │ en el SigObj            │
+  │                              │ evento OK ────────────────────────►│                          │
+  │                              │ await getTextData(BASE64)          │                          │
+  │                              │ await renderBitmap(...)            │                          │
+  │                              │ POST /api/firmas ──► MySQL         │                          │
+  │                              │ muestra "Guardado (ID #…)"         │                          │
+  │                              │ emite @captured → Apartado de Firmas│                          │</div>
+
+  <h3>2 · Guardado en el backend</h3>
+  <div class="flow">WacomSignature.client.vue ──POST /api/firmas──► FirmasController::create
+                                                         │ valida nombre/dni/codigo
+                                                         │ hash_integridad = sha256(codigo|dni|nombre)
+                                                         │ FirmaModel::insert
+                                                         ▼
+                                                    MySQL firmas_digitales
+                                                         │
+      ◄──────────── 201 { status, hash, id } ────────────┘
+      se muestra el badge "Guardado en MySQL (ID #…)"
+      se emite @saved(uuid) → botón "Guardado ✓"</div>
+
+  <h3>3 · Desencriptar y verificar</h3>
+  <div class="flow">Código pegado
+   │
+   ├─ ¿empieza con SIM_WACOM_V1:? ── sí ──► decodifica sobre Base64 + valida hash SHA-256
+   │
+   └─ no ──► sigObj.setTextData(código)
+              │ checkIntegrity(SHA256 → SHA512 → SHA1 → MD5)
+              │ getExtraData(NOMBRE_COMPLETO / DNI / RAZON_DOCUMENTO / FECHA_CAPTURA)
+              │ renderBitmap → PNG
+              ▼
+        POST /api/firmas/verificar
+              │ busca por codigo_encriptado en MySQL
+              │ recalcula sha256(código|dni|nombre)
+              │ compara con hash_equals
+              ▼
+        integro = resultado local AND resultado de BD
+        se muestra nombre, DNI, razón, fecha e imagen</div>
+
+  <!-- ============================================================ -->
+  <h2 id="sdk-quirks">Particularidades del SDK Wacom (leer antes de tocar)</h2>
+
+  <p>
+    El SDK v3 está compilado a WebAssembly y su API tiene varios comportamientos que no están
+    documentados y que ya nos costaron errores. Están todos comprobados:
+  </p>
+
+  <table>
+    <thead><tr><th>#</th><th>Comportamiento</th><th>Qué hacer</th></tr></thead>
+    <tbody>
+      <tr><td>1</td><td><code>Config.buttons</code> está vacío por defecto (size 0).</td><td>Crear <code>new sdk.Button()</code>, asignar <code>text</code>/<code>onClick</code> y <code>push_back</code>.</td></tr>
+      <tr><td>2</td><td><code>STUDevice.isConnected()</code> lanza un TypeError interno (llama <code>device.opened()</code> como función).</td><td>No usarlo jamás; llevar una bandera propia de conexión.</td></tr>
+      <tr><td>3</td><td>En WebHID, <code>HIDDevice.opened</code> es una propiedad booleana, no un método.</td><td>Leerla como valor; nunca invocarla.</td></tr>
+      <tr><td>4</td><td><code>StuCaptDialog</code> no necesita <code>startCapture()</code> (solo <code>SigCaptDialog</code>).</td><td>No llamarlo en el flujo STU; en el de mouse sí.</td></tr>
+      <tr><td>5</td><td><code>getTextData()</code>, <code>checkIntegrity()</code>, <code>getWho()</code>, <code>getExtraData()</code> y <code>renderBitmap()</code> son asíncronos en el navegador.</td><td>Usar <code>await</code> siempre.</td></tr>
+      <tr><td>6</td><td><code>setSigData()</code> interpreta el string como bytes binarios.</td><td>Para Base64 usar <code>setTextData()</code>; para binario, <code>setSigData(Uint8Array)</code>.</td></tr>
+      <tr><td>7</td><td><code>checkIntegrity(tipo)</code> devuelve <code>MISSING</code> si el sello no es de ese tipo.</td><td>Probar varios tipos hasta obtener <code>OK</code>.</td></tr>
+      <tr><td>8</td><td><code>setLicence()</code> es asíncrono y usa almacenamiento del navegador (IndexedDB/localStorage) + red.</td><td>Usar <code>await</code>; sin navegador real falla ("Error accessing to local storage").</td></tr>
+      <tr><td>9</td><td>Sin <code>Config.sessionID</code> se descartan los trazos (el SDK compara <code>penData.sessionId</code>).</td><td>Asignar un número aleatorio de 32 bits.</td></tr>
+      <tr><td>10</td><td>La marca de agua "Evaluación" aparece con licencia de evaluación (la dibuja el JS y el WASM).</td><td>Se filtra <code>fillText</code> del canvas y se anula <code>isEvaluation()</code>. Con licencia comercial no aparece.</td></tr>
+      <tr><td>11</td><td>La ruta <code>encryptSTU = true</code> falla con esta STU-430.</td><td>Se usa <code>false</code>; el contenido de la firma sigue cifrado con AES.</td></tr>
+      <tr><td>12</td><td>Conectar el mismo HIDDevice dos veces (manual + diálogo) corrompe el estado.</td><td>Dejar que <code>StuCaptDialog.open</code> abra y cierre la conexión.</td></tr>
+      <tr><td>13</td><td><code>TypeError: Emval.toValue(...)[getStringOrSymbol(...)] is not a function</code> significa: el WASM llamó un método JS que no existe en el objeto (embind).</td><td>Revisar qué método del SDK se invocó (pila completa en la caja roja o en la consola).</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ============================================================ -->
+  <h2 id="ejecutar">Cómo ejecutar</h2>
+
+  <h3>1 · Backend + base de datos (Docker)</h3>
+<pre><code>docker-compose up -d
+docker-compose restart backend_ci4
+docker-compose ps          <span class="c"># verificar contenedores</span></code></pre>
+
+  <h3>2 · Frontend</h3>
+<pre><code>cd frontend
+npm install
+npm run dev                <span class="c"># http://localhost:3000</span></code></pre>
+
+  <h3>3 · Uso</h3>
+  <ol class="steps">
+    <li>Conectar la Wacom STU-430 por USB.</li>
+    <li>Abrir <code>http://localhost:3000</code> en Chrome/Edge.</li>
+    <li>La primera vez, pulsar <strong>Vincular USB (1ra vez)</strong> y autorizar la tableta en el diálogo del navegador.</li>
+    <li>Escribir nombre y DNI, y pulsar <strong>Capturar en Wacom STU-430</strong>.</li>
+    <li>Firmar en la tableta y pulsar <strong>Aceptar</strong> (o Borrar / Cancelar).</li>
+    <li>La firma queda en el "Apartado de Firmas" y guardada en MySQL.</li>
+  </ol>
+
+  <div class="callout warn">
+    <span class="title">Windows + WSL</span>
+    Si el proyecto está en <code>/mnt/c/...</code> y se ejecuta desde WSL, los binarios nativos de
+    Node instalados para Windows (p. ej. rolldown) no funcionan en Linux. Ejecuta
+    <code>npm run dev</code> desde Windows, o reinstala <code>node_modules</code> dentro de WSL.
+  </div>
+
+  <!-- ============================================================ -->
+  <h2 id="problemas">Solución de problemas</h2>
+
+  <table>
+    <thead><tr><th>Síntoma</th><th>Causa probable</th><th>Solución</th></tr></thead>
+    <tbody>
+      <tr><td>No se guarda en la BD</td><td>MySQL apagado o credenciales mal</td><td>Revisar <code>docker-compose ps</code> y logs de <code>db_firmas</code>.</td></tr>
+      <tr><td>Error de CORS</td><td>Origen del frontend no permitido</td><td>Actualizar <code>Cors.php</code> y <code>FirmasController::cors()</code>.</td></tr>
+      <tr><td>La tableta no se detecta</td><td>Sin permiso USB o desconectada</td><td>Conectar y aceptar el permiso (botón "Vincular USB").</td></tr>
+      <tr><td>La pantalla de la STU sale vacía o cortada</td><td>Fuente/offset mal ajustado</td><td>Ajustar <code>reason/signatory/date</code> en <code>buildBaseCapConfig()</code>.</td></tr>
+      <tr><td>400 Bad Request al guardar</td><td>Body sin nombre, DNI o código</td><td>Ver el mensaje real del backend (<code>messages.error</code>) en la alerta.</td></tr>
+      <tr><td>Duplicate entry … for key 'firmas_digitales.uuid'</td><td>Se reenvió una firma ya guardada</td><td>El botón ya se desactiva solo; si ocurre, borrar la fila o no reenviar.</td></tr>
+      <tr><td><code>codigo_encriptado</code> guardado como <code>[object Promise]</code></td><td>Faltaba <code>await</code> en <code>getTextData()</code></td><td>Versión corregida; borrar las filas antiguas inválidas.</td></tr>
+      <tr><td>El desencriptado dice que el código no es legible</td><td>Código copiado incompleto</td><td>Copiarlo con el botón "Copiar Código Único".</td></tr>
+    </tbody>
+  </table>
+
+  <!-- ============================================================ -->
+  <h2 id="glosario">Glosario</h2>
+
+  <table>
+    <thead><tr><th>Término</th><th>Significado</th></tr></thead>
+    <tbody>
+      <tr><td><strong>STU-430</strong></td><td>Tableta de firma Wacom con pantalla LCD monocroma de 320×200 y lápiz digitalizador.</td></tr>
+      <tr><td><strong>WebHID</strong></td><td>API del navegador para hablar directamente con dispositivos USB HID (la tableta). Requiere Chrome/Edge y contexto seguro.</td></tr>
+      <tr><td><strong>WASM / WebAssembly</strong></td><td>Formato binario en el que el SDK Wacom se ejecuta dentro del navegador.</td></tr>
+      <tr><td><strong>FSS</strong></td><td>Forensic Signature Stream: formato binario de Wacom que contiene los trazos, datos y metadatos de una firma.</td></tr>
+      <tr><td><strong>SigObj</strong></td><td>Objeto del SDK que representa una firma: captura, cifra, extrae datos y renderiza la imagen.</td></tr>
+      <tr><td><strong>StuCaptDialog</strong></td><td>Diálogo de captura que se dibuja en la pantalla de la STU-430 y recibe los trazos de la tableta.</td></tr>
+      <tr><td><strong>SigCaptDialog</strong></td><td>Diálogo de captura en la propia página web (mouse/touch/pen).</td></tr>
+      <tr><td><strong>ExtraData</strong></td><td>Datos personalizados (nombre, DNI, razón…) incrustados dentro de la firma cifrada.</td></tr>
+      <tr><td><strong>Embind / Emval</strong></td><td>Mecanismo de Emscripten que permite al WASM llamar funciones y objetos de JavaScript.</td></tr>
+      <tr><td><strong>JLO</strong></td><td>Municipalidad destinataria del sistema.</td></tr>
+    </tbody>
+  </table>
+
+  <footer class="docs-footer">
+    <span>Sistema STU · Firmas Digitales Wacom STU-430 · Municipalidad de JLO</span>
+    <span>Documentación generada para el equipo de desarrollo · <a href="../">Volver al sistema</a></span>
+  </footer>
+
+</main>
+
+<a class="top-link" href="#intro" title="Volver arriba">↑</a>
+<script src="./script.js"></script>
+</body>
+</html>

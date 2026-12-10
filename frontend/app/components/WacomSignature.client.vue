@@ -1,6 +1,14 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
-import type { DecryptedSignatureResult } from '~/composables/useWacomSignature'
+import { ref, onMounted, onBeforeUnmount } from 'vue'
+import type {
+  CapturedSignaturePayload,
+  DecryptedSignatureResult
+} from '~/composables/useWacomSignature'
+
+const emit = defineEmits<{
+  captured: [CapturedSignaturePayload]
+  saved: [string]
+}>()
 
 const {
   status,
@@ -32,8 +40,30 @@ const encryptedInput = ref<string>('')
 const decryptedData = ref<DecryptedSignatureResult | null>(null)
 const decryptError = ref<string | null>(null)
 
+// Muestra el stack completo de errores no capturados (SDK Wacom) en la caja roja
+const formatError = (err: any) => {
+  if (!err) return 'Error desconocido'
+  const stack = typeof err.stack === 'string'
+    ? err.stack.split('\n').slice(0, 15).join('\n')
+    : ''
+  return `${err.name || 'Error'}: ${err.message || String(err)}\n${stack}`
+}
+const onWindowError = (e: ErrorEvent) => {
+  if (e.error) errorMessage.value = formatError(e.error)
+}
+const onUnhandledRejection = (e: PromiseRejectionEvent) => {
+  errorMessage.value = formatError(e.reason)
+}
+
 onMounted(async () => {
+  window.addEventListener('error', onWindowError)
+  window.addEventListener('unhandledrejection', onUnhandledRejection)
   await initSdk()
+})
+
+onBeforeUnmount(() => {
+  window.removeEventListener('error', onWindowError)
+  window.removeEventListener('unhandledrejection', onUnhandledRejection)
 })
 
 // BOTÓN 1: Exclusivo para la Wacom STU-430 física real (NO usa simulación)
@@ -53,6 +83,7 @@ const handleCaptureSTU = async () => {
   if (result) {
     lastCaptured.value = result
     encryptedInput.value = result.codigo_encriptado
+    emit('captured', result)
     await saveSignatureToBackend(result)
   }
 }
@@ -77,6 +108,7 @@ const handleCaptureMouseSimulation = async () => {
   if (result) {
     lastCaptured.value = result
     encryptedInput.value = result.codigo_encriptado
+    emit('captured', result)
     await saveSignatureToBackend(result)
   }
 }
@@ -92,9 +124,14 @@ const saveSignatureToBackend = async (payload: any) => {
       body: payload
     })
     dbSaveMessage.value = `Guardado en MySQL (ID #${res.id}) · Sello SHA-256: ${String(res.hash || '').slice(0, 16)}...`
+    emit('saved', payload.uuid)
   } catch (err: any) {
     console.error('Error guardando en CodeIgniter 4:', err)
-    const backendMsg = err?.data?.message || err?.message || 'Error de red o CORS'
+    const backendMsg =
+      err?.data?.messages?.error ||
+      err?.data?.message ||
+      err?.message ||
+      'Error de red o CORS'
     dbSaveMessage.value = `Error al guardar: ${backendMsg}`
   } finally {
     savingToDb.value = false
@@ -116,7 +153,8 @@ const handleDecrypt = async () => {
   // 1. Desencriptamos criptográficamente con el SDK de Wacom (o simulación)
   const localDecrypted = await decryptSignatureCode(code)
   if (!localDecrypted) {
-    decryptError.value = 'El código encriptado es inválido o ha sido manipulado.'
+    decryptError.value =
+      'No se pudo leer el código: puede estar incompleto o alterado. Copia el código completo con el botón "Copiar Código Único" y vuelve a intentar.'
     return
   }
 
@@ -284,7 +322,7 @@ const downloadPng = (base64: string, fileName: string) => {
             <li><strong>Fecha:</strong> {{ decryptedData.fecha }}</li>
           </ul>
 
-          <div class="decrypted-img-box">
+          <div v-if="decryptedData.imagenBase64" class="decrypted-img-box">
             <img :src="decryptedData.imagenBase64" alt="Firma desencriptada" />
             <button
               class="btn-download"
@@ -601,6 +639,9 @@ const downloadPng = (base64: string, fileName: string) => {
   padding: 0.7rem 1rem;
   border-radius: 8px;
   font-size: 0.85rem;
+  white-space: pre-wrap;
+  word-break: break-word;
+  font-family: ui-monospace, monospace;
 }
 .modal-backdrop {
   position: fixed;

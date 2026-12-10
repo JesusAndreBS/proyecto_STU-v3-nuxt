@@ -1,29 +1,39 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import type { SignatureRecord } from '~/composables/useWacomSignature'
+import type { CapturedSignaturePayload } from '~/composables/useWacomSignature'
 
-const records = ref<SignatureRecord[]>([])
+const records = ref<CapturedSignaturePayload[]>([])
 const sendingId = ref<string | null>(null)
+const savedIds = ref<string[]>([])
 
-const addRecord = (record: SignatureRecord) => {
+const addRecord = (record: CapturedSignaturePayload) => {
   records.value.unshift(record)
 }
 
-const removeRecord = (id: string) => {
-  records.value = records.value.filter((item) => item.id !== id)
+const markSaved = (id: string) => {
+  if (!savedIds.value.includes(id)) savedIds.value.push(id)
 }
 
-const sendToApi = async (record: SignatureRecord) => {
-  sendingId.value = record.id
+const removeRecord = (id: string) => {
+  records.value = records.value.filter((item) => item.uuid !== id)
+}
+
+const sendToApi = async (record: CapturedSignaturePayload) => {
+  sendingId.value = record.uuid
   try {
     await $fetch('http://localhost:8080/api/firmas', {
       method: 'POST',
       body: record
     })
+    markSaved(record.uuid)
     alert('Firma enviada correctamente al backend.')
   } catch (err: any) {
     console.error(err)
-    const msg = err?.data?.message || err?.message || 'No se pudo conectar al backend'
+    const msg =
+      err?.data?.messages?.error ||
+      err?.data?.message ||
+      err?.message ||
+      'No se pudo conectar al backend'
     alert(`No se pudo guardar: ${msg}`)
   } finally {
     sendingId.value = null
@@ -39,33 +49,46 @@ const sendToApi = async (record: SignatureRecord) => {
     </header>
 
     <main class="main-content">
-      <WacomSignature @captured="addRecord" />
+      <WacomSignature @captured="addRecord" @saved="markSaved" />
 
-      <section v-if="records.length > 0" class="records-section">
-        <h3>Firmas registradas ({{ records.length }})</h3>
+      <section class="records-section">
+        <h3>Apartado de Firmas ({{ records.length }})</h3>
+        <p v-if="records.length === 0" class="records-empty">
+          Aún no hay firmas capturadas en esta sesión.
+        </p>
 
         <div class="records-grid">
-          <article v-for="item in records" :key="item.id" class="record-item">
-            <img :src="item.imagenBase64" :alt="item.firmante" />
+          <article v-for="item in records" :key="item.uuid" class="record-item">
+            <img :src="item.imagen_base64" :alt="item.nombre_firmante" />
             <div class="record-body">
-              <strong>{{ item.firmante }}</strong>
-              <p class="reason">{{ item.motivo }} · Doc: {{ item.documento }}</p>
-              <small>{{ item.fecha }} · {{ item.dispositivo }}</small>
+              <strong>{{ item.nombre_firmante }}</strong>
+              <p class="reason">{{ item.razon }} · DNI: {{ item.dni }}</p>
+              <small>{{ item.fecha_firma }} · {{ item.dispositivo_info }}</small>
 
               <div class="record-actions">
                 <button
                   class="btn-api"
-                  :disabled="sendingId === item.id"
+                  :disabled="sendingId === item.uuid || savedIds.includes(item.uuid)"
                   @click="sendToApi(item)"
                 >
-                  {{ sendingId === item.id ? 'Enviando...' : 'Guardar en BD' }}
+                  {{
+                    savedIds.includes(item.uuid)
+                      ? 'Guardado ✓'
+                      : sendingId === item.uuid
+                        ? 'Enviando...'
+                        : 'Guardar en BD'
+                  }}
                 </button>
-                <button class="btn-del" @click="removeRecord(item.id)">Eliminar</button>
+                <button class="btn-del" @click="removeRecord(item.uuid)">Eliminar</button>
               </div>
             </div>
           </article>
         </div>
       </section>
+
+      <footer class="docs-footer">
+        <a href="/documentacion/index.html" target="_blank" rel="noopener">Documentacion</a>
+      </footer>
     </main>
   </div>
 </template>
@@ -100,6 +123,10 @@ const sendToApi = async (record: SignatureRecord) => {
 }
 .records-section {
   margin-top: 2rem;
+}
+.records-empty {
+  color: #64748b;
+  font-size: 0.88rem;
 }
 .records-grid {
   display: grid;
@@ -160,5 +187,19 @@ const sendToApi = async (record: SignatureRecord) => {
   border-radius: 6px;
   font-size: 0.82rem;
   cursor: pointer;
+}
+.docs-footer {
+  margin-top: 2.5rem;
+  padding-top: 1rem;
+  border-top: 1px solid #e2e8f0;
+  text-align: center;
+}
+.docs-footer a {
+  color: #2563eb;
+  font-weight: 600;
+  text-decoration: none;
+}
+.docs-footer a:hover {
+  text-decoration: underline;
 }
 </style>
