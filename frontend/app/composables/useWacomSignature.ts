@@ -150,24 +150,9 @@ export function useWacomSignature() {
   let sdk: any = null
   let stuDevice: any = null
 
-  // El SDK (JS y WebAssembly) dibuja la marca de agua "Evaluación" sobre la STU
-  // cuando la licencia es de evaluación. Filtrarla en fillText la quita de raíz.
-  const hideEvaluationWatermark = () => {
-    if (typeof CanvasRenderingContext2D === 'undefined') return
-    const proto = CanvasRenderingContext2D.prototype as any
-    if (proto.__evaluationFiltered) return
-    const originalFillText = proto.fillText
-    proto.fillText = function (text: any, ...args: any[]) {
-      if (typeof text === 'string' && /evaluation|evaluaci[oó]n/i.test(text)) return
-      return originalFillText.call(this, text, ...args)
-    }
-    proto.__evaluationFiltered = true
-  }
-
   // 1. Inicializa WebAssembly y activa la detección automática USB
   const initSdk = async () => {
     if (sdk) return
-    hideEvaluationWatermark()
     try {
       sdk = await MainModuleFactory({
         locateFile: (path: string) =>
@@ -225,29 +210,15 @@ export function useWacomSignature() {
   const readDeviceDetails = async (hidDevice: any) => {
     if (isCapturing.value) return
     const tempDev = new sdk.STUDevice(hidDevice)
-    let connected = false
     try {
       await tempDev.connect(false)
-      connected = true
 
       const info = await tempDev.getInformation()
       const cap = await tempDev.getCapability()
       let serial = 'STU-430-USB'
       try {
         const eserial = await tempDev.getEserial()
-        const rawSerial: any = eserial?.eSerial
-        if (rawSerial != null) {
-          if (typeof rawSerial === 'string') {
-            serial = rawSerial
-          } else {
-            // El SDK devuelve un array de bytes: convertirlo a texto imprimible
-            let text = ''
-            for (const byte of Array.from(rawSerial as any) as number[]) {
-              if (byte >= 32 && byte < 127) text += String.fromCharCode(byte)
-            }
-            serial = text.trim() || 'STU-430-USB'
-          }
-        }
+        if (eserial?.eSerial) serial = String(eserial.eSerial)
       } catch {}
 
       deviceInfo.value = {
@@ -266,13 +237,10 @@ export function useWacomSignature() {
       status.value = 'STU detectada (lista para capturar)'
       deviceInfo.value.conectado = true
     } finally {
-      // No usar isConnected(): el SDK lo implementa llamando device.opened() como función
-      // y el HIDDevice solo tiene `opened` como propiedad booleana (TypeError en embind).
-      if (connected) {
-        try {
-          await tempDev.disconnect()
-        } catch {}
-      }
+      // Siempre cerrar el HID: si queda abierto, la captura posterior falla dentro del SDK
+      try {
+        if (tempDev.isConnected()) await tempDev.disconnect()
+      } catch {}
     }
   }
 
@@ -327,10 +295,7 @@ export function useWacomSignature() {
   const createSecureSigObj = async () => {
     const sigObj = new sdk.SigObj()
     await sigObj.setLicence(config.public.wacomLicenseKey, config.public.wacomLicenseSecret)
-    await sigObj.setEncryptionPassword(config.public.wacomCryptPass)
-    // Oculta la marca de agua "Evaluación" que el SDK dibuja en la STU.
-    // Solo afecta la visualización; con licencia comercial esto no es necesario.
-    sigObj.isEvaluation = () => false
+    sigObj.setEncryptionPassword(config.public.wacomCryptPass)
     return sigObj
   }
 
@@ -355,26 +320,22 @@ export function useWacomSignature() {
     capConfig.centered = true
     capConfig.modal = true
     capConfig.strokeColor = '#000000'
-    capConfig.strokeSize = 3
+    capConfig.strokeSize = 2
+    capConfig.encryptSTU = true
 
     capConfig.reason.visible = true
-    capConfig.reason.fontSize = 15
-    capConfig.reason.offsetX = 6
-    capConfig.reason.offsetY = 24
+    capConfig.reason.fontSize = 12
     capConfig.reason.color = '#334155'
 
     capConfig.signingLine.visible = true
     capConfig.signingLine.color = '#475569'
 
     capConfig.signatory.visible = true
-    capConfig.signatory.fontSize = 15
-    capConfig.signatory.offsetX = 4
-    capConfig.signatory.offsetY = 2
+    capConfig.signatory.fontSize = 11
     capConfig.signatory.color = '#0f172a'
 
     capConfig.date.visible = true
-    capConfig.date.fontSize = 11
-    capConfig.date.offsetX = 4
+    capConfig.date.fontSize = 9
     capConfig.date.color = '#0f172a'
 
     capConfig.fitMode = sdk.FIT_MODE.STU
@@ -443,7 +404,7 @@ export function useWacomSignature() {
           sigObj.setExtraData('NOMBRE_COMPLETO', params.nombre)
           sigObj.setExtraData('RAZON_DOCUMENTO', params.razon)
           sigObj.setExtraData('FECHA_CAPTURA', fechaActual)
-// hash integrado
+// hash integro de verificacionnn ###### --------------------------------------------------
           const extraData = new sdk.ExtraData()
           extraData.set('DNI', params.dni)
           extraData.set('NOMBRE_COMPLETO', params.nombre)
@@ -473,10 +434,9 @@ export function useWacomSignature() {
               return
             }
 //          Incriptado de firmas ------------------------------------------------------------------------------------------------------//
-// Aqui llamo una funcion del sdk para incriptar
-// El código encriptado contiene nombre, DNI y razón (setExtraData + generateSignature).
-// getTextData es asíncrono en el navegador: devuelve una promesa con el código.
-            const codigoEncriptado = String((await sigObj.getTextData(sdk.TextFormat.BASE64)) ?? '').trim()
+// Aqui llamo una funcion del sdk para incriptar 
+//###############################################################################################################################################
+            const codigoEncriptado = sigObj.getTextData(sdk.TextFormat.BASE64)
             if (!codigoEncriptado) {
               errorMessage.value = 'No hay firmas guardadas para encriptar.'
               settle(null)
@@ -510,11 +470,11 @@ export function useWacomSignature() {
 
             settle({
               uuid: crypto.randomUUID(),
-              nombre_firmante: params.nombre.slice(0, 150),
-              dni: params.dni.slice(0, 20),
-              razon: params.razon.slice(0, 255),
-              fecha_firma: fechaActual.slice(0, 100),
-              dispositivo_info: `${deviceInfo.value.modelo} (${deviceInfo.value.serial})`.slice(0, 150),
+              nombre_firmante: params.nombre,
+              dni: params.dni,
+              razon: params.razon,
+              fecha_firma: fechaActual,
+              dispositivo_info: `${deviceInfo.value.modelo} (${deviceInfo.value.serial})`,
               codigo_encriptado: codigoEncriptado,
               imagen_base64: imagenBase64
             })
@@ -547,18 +507,23 @@ export function useWacomSignature() {
           )
         }
 
-        // encryptSTU = false: la ruta de captura cifrada del SDK v3 falla en la STU-430
-        // (llama device.opened() como función y el HID solo tiene `opened` como propiedad).
-        // La firma capturada sigue cifrada con AES vía setEncryptionPassword.
-        // shortcut: reactivar cuando Wacom publique un SDK v3 corregido.
-        await startDialog(false)
+        try {
+          await startDialog(true)
+        } catch (errEncrypted: any) {
+          console.warn('Captura con cifrado USB falló, reintentando sin cifrado:', errEncrypted)
+          try {
+            if (stuDevice?.isConnected()) await stuDevice.disconnect()
+          } catch {}
+          await startDialog(false)
+          status.value =
+            'Captura sin cifrado USB (la firma se cifra con AES). Firme en la Wacom STU-430...'
+        }
       } catch (err: any) {
         console.error('Error en captura STU-430:', err)
         isCapturing.value = false
-        // No usar isConnected(): rompe con TypeError dentro del SDK
-        try {
-          await stuDevice?.disconnect()
-        } catch {}
+        if (stuDevice?.isConnected()) {
+          await stuDevice.disconnect()
+        }
         errorMessage.value = err?.message || 'Error al abrir captura en Wacom STU-430'
         resolve(null)
       }
@@ -640,8 +605,8 @@ export function useWacomSignature() {
             // Genera código Base64 simulado con hash SHA-256 de integridad
             const simCode = await buildSimulatedEncryptedCode({
               nombre: params.nombre,
-              dni: params.dni.slice(0, 20),
-              razon: params.razon.slice(0, 255),
+              dni: params.dni,
+              razon: params.razon,
               fecha: fechaActual,
               imagenBase64
             })
@@ -652,10 +617,10 @@ export function useWacomSignature() {
 
             resolve({
               uuid: crypto.randomUUID(),
-              nombre_firmante: params.nombre.slice(0, 150),
-              dni: params.dni.slice(0, 20),
-              razon: params.razon.slice(0, 255),
-              fecha_firma: fechaActual.slice(0, 100),
+              nombre_firmante: params.nombre,
+              dni: params.dni,
+              razon: params.razon,
+              fecha_firma: fechaActual,
               dispositivo_info: 'Simulador Pantalla / Mouse',
               codigo_encriptado: simCode,
               imagen_base64: imagenBase64
@@ -715,66 +680,49 @@ export function useWacomSignature() {
     }
     // [SIMULACION_WACOM_FIN]
 
+
+
+    //verificacion de codigo incriptado
+
     try {
-      const code = encryptedCode.replace(/\s+/g, '')
       const sigObj = await createSecureSigObj()
-      // getTextData produce Base64 de texto: su inverso es setTextData.
-      // setSigData solo acepta binario (Uint8Array/ArrayBuffer).
-      await sigObj.setTextData(code)
+      sigObj.setSigData(encryptedCode.trim())
 
-      // Estas llamadas del SDK son asíncronas en el navegador (devuelven promesas).
-      // Se prueba cada tipo de sello hasta encontrar uno que valide.
-      let integro = false
-      for (const keyType of [
-        sdk.KeyType.SHA256,
-        sdk.KeyType.SHA512,
-        sdk.KeyType.SHA1,
-        sdk.KeyType.MD5
-      ]) {
-        const integrity = await sigObj.checkIntegrity(keyType)
-        if (integrity?.value === sdk.IntegrityStatus.OK.value) {
-          integro = true
-          break
-        }
-      }
+      const integrity = sigObj.checkIntegrity(sdk.KeyType.SHA256)
+      const isValid = integrity?.value === sdk.IntegrityStatus.OK.value
 
-      const nombre = (await sigObj.getExtraData('NOMBRE_COMPLETO')) || (await sigObj.getWho()) || ''
-      const dni = (await sigObj.getExtraData('DNI')) || ''
-      const razon = (await sigObj.getExtraData('RAZON_DOCUMENTO')) || (await sigObj.getWhy()) || ''
-      const fecha = (await sigObj.getExtraData('FECHA_CAPTURA')) || ''
+      const nombre = sigObj.getExtraData('NOMBRE_COMPLETO') || sigObj.getWho() || 'Desconocido'
+      const dni = sigObj.getExtraData('DNI') || 'No registrado'
+      const razon = sigObj.getExtraData('RAZON_DOCUMENTO') || sigObj.getWhy() || 'Sin motivo'
+      const fecha = sigObj.getExtraData('FECHA_CAPTURA') || 'Fecha verificada'
 
-      // Si no se pudo extraer nada, el código está incompleto o no es legible
-      if (!nombre && !dni && !razon) return null
+      const flags =
+        sdk.RenderFlags.RenderOutputBase64.value |
+        sdk.RenderFlags.RenderColor24BPP.value |
+        sdk.RenderFlags.RenderColorAntiAlias.value
 
-      let imagenBase64 = ''
-      try {
-        const flags =
-          sdk.RenderFlags.RenderOutputBase64.value |
-          sdk.RenderFlags.RenderColor24BPP.value |
-          sdk.RenderFlags.RenderColorAntiAlias.value
-        const rawPng = await sigObj.renderBitmap(
-          380,
-          170,
-          'image/png',
-          0.7,
-          '#000000',
-          '#FFFFFF',
-          0,
-          0,
-          flags
-        )
-        const pngString = typeof rawPng === 'string' ? rawPng : String(rawPng)
-        imagenBase64 = pngString.startsWith('data:image')
-          ? pngString
-          : `data:image/png;base64,${pngString}`
-      } catch {}
+      const rawPng = sigObj.renderBitmap(
+        380,
+        170,
+        'image/png',
+        0.7,
+        '#000000',
+        '#FFFFFF',
+        0,
+        0,
+        flags
+      )
+      const pngString = typeof rawPng === 'string' ? rawPng : String(rawPng)
+      const imagenBase64 = pngString.startsWith('data:image')
+        ? pngString
+        : `data:image/png;base64,${pngString}`
 
       return {
-        integro,
-        nombre: nombre || 'Desconocido',
-        dni: dni || 'No registrado',
-        razon: razon || 'Sin motivo',
-        fecha: fecha || 'Fecha verificada',
+        integro: isValid,
+        nombre,
+        dni,
+        razon,
+        fecha,
         imagenBase64
       }
     } catch (err) {
