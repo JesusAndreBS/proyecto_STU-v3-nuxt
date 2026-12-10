@@ -1,0 +1,41 @@
+services:
+  db_firmas:
+    image: mysql:8.0
+    container_name: stu_mysql
+    restart: always
+    environment:
+      MYSQL_ROOT_PASSWORD: root_password
+      MYSQL_DATABASE: firmas_wacom_db
+      MYSQL_USER: wacom_user
+      MYSQL_PASSWORD: wacom_password
+    ports:
+      - "3306:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./database/init.sql:/docker-entrypoint-initdb.d/init.sql
+
+  backend_ci4:
+    build: ./backend
+    container_name: stu_ci4_api
+    restart: always
+    environment:
+      CI_ENVIRONMENT: development
+      database.default.hostname: db_firmas
+      database.default.database: firmas_wacom_db
+      database.default.username: wacom_user
+      database.default.password: wacom_password
+      database.default.DBDriver: MySQLi
+      database.default.port: 3306
+    ports:
+      - "8080:80"
+    volumes:
+      - ./backend:/var/www/html
+      - ci4_vendor:/var/www/html/vendor
+      - ci4_writable:/var/www/html/writable
+    depends_on:
+      - db_firmas
+
+volumes:
+  mysql_data:
+  ci4_vendor:
+  ci4_writable:

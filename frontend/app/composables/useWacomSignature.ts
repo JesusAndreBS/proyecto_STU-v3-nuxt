@@ -1,0 +1,659 @@
+import { ref } from 'vue'
+import MainModuleFactory from '@wacom/signature-sdk'
+
+export interface DeviceAboutInfo {
+  conectado: boolean
+  modelo: string
+  serial: string
+  firmware: string
+  resolucionPantalla: string
+  areaFirma: string
+}
+
+export interface DecryptedSignatureResult {
+  integro: boolean
+  nombre: string
+  dni: string
+  razon: string
+  fecha: string
+  imagenBase64: string
+}
+
+export interface CapturedSignaturePayload {
+  uuid: string
+  nombre_firmante: string
+  dni: string
+  razon: string
+  fecha_firma: string
+  dispositivo_info: string
+  codigo_encriptado: string
+  imagen_base64: string
+}
+
+// ============================================================================
+// [SIMULACION_WACOM_INICIO] - Borrar este bloque cuando ya no uses simulación
+// ============================================================================
+const SIM_CODE_PREFIX = 'SIM_WACOM_V1:'
+const SIM_SECRET_SALT = 'WACOM_STU430_SIM_SECRET_2026'
+
+const computeSimHashHex = async (payloadJson: string): Promise<string> => {
+  const data = new TextEncoder().encode(`${SIM_SECRET_SALT}|${payloadJson}`)
+  const digestBuffer = await crypto.subtle.digest('SHA-256', data)
+  const digestArray = Array.from(new Uint8Array(digestBuffer))
+  return digestArray.map((b) => b.toString(16).padStart(2, '0')).join('')
+}
+
+export const buildSimulatedEncryptedCode = async (data: {
+  nombre: string
+  dni: string
+  razon: string
+  fecha: string
+  imagenBase64: string
+}): Promise<string> => {
+  const payloadObj = {
+    nombre: data.nombre,
+    dni: data.dni,
+    razon: data.razon,
+    fecha: data.fecha,
+    imagenBase64: data.imagenBase64
+  }
+  const payloadJson = JSON.stringify(payloadObj)
+  const sigHash = await computeSimHashHex(payloadJson)
+
+  const envelopeJson = JSON.stringify({
+    p: payloadObj,
+    h: sigHash
+  })
+
+  const bytes = new TextEncoder().encode(envelopeJson)
+  let binary = ''
+  for (let i = 0; i < bytes.length; i++) {
+    binary += String.fromCharCode(bytes[i])
+  }
+  return `${SIM_CODE_PREFIX}${btoa(binary)}`
+}
+
+const tryDecryptSimulatedCode = async (
+  encryptedCode: string
+): Promise<DecryptedSignatureResult | null> => {
+  const clean = encryptedCode.trim()
+  if (!clean.startsWith(SIM_CODE_PREFIX)) return null
+
+  try {
+    const base64Part = clean.slice(SIM_CODE_PREFIX.length).trim()
+    if (!base64Part) return null
+
+    const binary = atob(base64Part)
+    const bytes = new Uint8Array(binary.length)
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i)
+    }
+    const envelopeJson = new TextDecoder().decode(bytes)
+    const envelope = JSON.parse(envelopeJson)
+
+    if (!envelope || typeof envelope !== 'object' || !envelope.p || !envelope.h) {
+      return null
+    }
+
+    const payloadObj = {
+      nombre: String(envelope.p.nombre ?? ''),
+      dni: String(envelope.p.dni ?? ''),
+      razon: String(envelope.p.razon ?? 'Document approval'),
+      fecha: String(envelope.p.fecha ?? ''),
+      imagenBase64: String(envelope.p.imagenBase64 ?? '')
+    }
+
+    const recomputedPayloadJson = JSON.stringify(payloadObj)
+    const expectedHash = await computeSimHashHex(recomputedPayloadJson)
+
+    // Si el código fue modificado o alterado, el hash no coincide y NO devuelve datos
+    if (String(envelope.h) !== expectedHash) {
+      return null
+    }
+
+    return {
+      nombre: payloadObj.nombre,
+      dni: payloadObj.dni,
+      razon: payloadObj.razon,
+      fecha: payloadObj.fecha,
+      imagenBase64: payloadObj.imagenBase64,
+      //-----------------------------------------------------------------------------------------------------------------------------------------------------------------
+      integro: true  // activar(true) o descativar(false) la validacion de hash de integracion para verificar si un dato fue modificado o no y recuperarlo ----------------------------------------------------------------- 
+    //--------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
+    }
+  } catch {
+    return null
+  }
+}
+// ============================================================================
+// [SIMULACION_WACOM_FIN]
+// ============================================================================
+
+export function useWacomSignature() {
+  const config = useRuntimeConfig()
+
+  const status = ref('Iniciando motor Wacom WASM...')
+  const isReady = ref(false)
+  const isCapturing = ref(false)
+  const needsFirstPermission = ref(false)
+  const errorMessage = ref<string | null>(null)
+
+  const deviceInfo = ref<DeviceAboutInfo>({
+    conectado: false,
+    modelo: 'No detectado',
+    serial: '-',
+    firmware: '-',
+    resolucionPantalla: '-',
+    areaFirma: '-'
+  })
+
+  let sdk: any = null
+  let stuDevice: any = null
+
+  // 1. Inicializa WebAssembly y activa la detección automática USB
+  const initSdk = async () => {
+    if (sdk) return
+    try {
+      sdk = await MainModuleFactory({
+        locateFile: (path: string) =>
+          path.endsWith('.wasm') ? '/wacom/signature-sdk.wasm' : path
+      })
+      isReady.value = true
+      status.value = 'SDK cargado. Buscando Wacom STU-430...'
+
+      await autoConnectSTU()
+
+      if (typeof navigator !== 'undefined' && 'hid' in navigator) {
+        navigator.hid.addEventListener('connect', async () => {
+          await autoConnectSTU()
+        })
+        navigator.hid.addEventListener('disconnect', () => {
+          deviceInfo.value.conectado = false
+          deviceInfo.value.modelo = 'Desconectada'
+          status.value = 'Wacom STU-430 desconectada'
+        })
+      }
+    } catch (err) {
+      console.error('Error iniciando WASM:', err)
+      errorMessage.value = 'Error cargando /wacom/signature-sdk.wasm'
+    }
+  }
+
+  // 2. Conexión silenciosa automática (sin popup si ya tiene permiso)
+  const autoConnectSTU = async () => {
+    if (!sdk || !sdk.STUDevice.isHIDSupported()) return
+    try {
+      const pairedDevices = await sdk.STUDevice.getDevices()
+      if (pairedDevices && pairedDevices.length > 0) {
+        await readDeviceDetails(pairedDevices[0])
+        needsFirstPermission.value = false
+      } else {
+        needsFirstPermission.value = true
+        status.value = 'Conecta la STU-430 (requiere autorización inicial única)'
+      }
+    } catch (e) {
+      console.warn('Auto-conexión en espera:', e)
+    }
+  }
+
+  // Solo se usa la 1ra vez si Chrome aún no tiene guardado el permiso USB
+  const authorizeFirstTimeUSB = async () => {
+    if (!sdk) return
+    const devices = await sdk.STUDevice.requestDevices()
+    if (devices && devices.length > 0) {
+      needsFirstPermission.value = false
+      await readDeviceDetails(devices[0])
+    }
+  }
+
+  // Lee los datos internos de hardware de la STU-430 para el modal "Acerca de"
+  const readDeviceDetails = async (hidDevice: any) => {
+    try {
+      const tempDev = new sdk.STUDevice(hidDevice)
+      await tempDev.connect(false)
+
+      const info = await tempDev.getInformation()
+      const cap = await tempDev.getCapability()
+      let serial = 'STU-430-USB'
+      try {
+        const eserial = await tempDev.getEserial()
+        if (eserial?.eSerial) serial = String(eserial.eSerial)
+      } catch {}
+
+      deviceInfo.value = {
+        conectado: true,
+        modelo: info?.modelName || 'Wacom STU-430',
+        serial,
+        firmware: `${info?.firmwareMajorVersion ?? 1}.${info?.firmwareMinorVersion ?? 0}`,
+        resolucionPantalla: `${cap?.screenWidth ?? 320} x ${cap?.screenHeight ?? 200} px`,
+        areaFirma: `${cap?.tabletMaxX ?? 9600} x ${cap?.tabletMaxY ?? 6000} puntos`
+      }
+
+      await tempDev.disconnect()
+      status.value = `Conectado automáticamente: ${deviceInfo.value.modelo}`
+    } catch (err) {
+      console.error('Error leyendo info STU:', err)
+      status.value = 'STU detectada (lista para capturar)'
+      deviceInfo.value.conectado = true
+    }
+  }
+
+  // Crea un SigObj con licencia y contraseña de cifrado AES
+  const createSecureSigObj = () => {
+    const sigObj = new sdk.SigObj()
+    sigObj.setLicence(config.public.wacomLicenseKey, config.public.wacomLicenseSecret)
+    sigObj.setEncryptionPassword(config.public.wacomCryptPass)
+    return sigObj
+  }
+
+  // Formatea fecha: "18:14:14 jueves, 12 de mayo de 2022"
+  const getFormattedSpanishDate = () => {
+    const now = new Date()
+    const hora = now.toTimeString().split(' ')[0]
+    const fecha = now.toLocaleDateString('es-ES', {
+      weekday: 'long',
+      day: 'numeric',
+      month: 'long',
+      year: 'numeric'
+    })
+    return `${hora} ${fecha}`
+  }
+
+  const buildBaseCapConfig = () => {
+    const capConfig = new sdk.Config()
+    capConfig.title = 'Captura de la firma'
+    capConfig.width = 480
+    capConfig.height = 280
+    capConfig.centered = true
+    capConfig.modal = true
+    capConfig.strokeColor = '#000000'
+    capConfig.strokeSize = 2
+    capConfig.encryptSTU = true
+
+    capConfig.reason.visible = true
+    capConfig.reason.fontSize = 12
+    capConfig.reason.color = '#334155'
+
+    capConfig.signingLine.visible = true
+    capConfig.signingLine.color = '#475569'
+
+    capConfig.signatory.visible = true
+    capConfig.signatory.fontSize = 11
+    capConfig.signatory.color = '#0f172a'
+
+    capConfig.date.visible = true
+    capConfig.date.fontSize = 11
+    capConfig.date.color = '#0f172a'
+
+    if (capConfig.buttons && capConfig.buttons.size() >= 3) {
+      capConfig.buttons.get(0).text = 'Aceptar'
+      capConfig.buttons.get(1).text = 'Borrar'
+      capConfig.buttons.get(2).text = 'Cancelar'
+    }
+
+    return capConfig
+  }
+
+  // 3A. FUNCIÓN EXCLUSIVA PARA WACOM STU-430 FÍSICA REAL (NO USA SIMULACIÓN)
+  const captureWithSTU = (params: {
+    nombre: string
+    dni: string
+    razon: string
+  }): Promise<CapturedSignaturePayload | null> => {
+    return new Promise(async (resolve) => {
+      try {
+        errorMessage.value = null
+        const pairedDevices = await sdk.STUDevice.getDevices()
+        const hasConnectedSTU = Boolean(pairedDevices && pairedDevices.length > 0)
+
+        if (!hasConnectedSTU) {
+          status.value = 'Wacom STU-430 no conectada'
+          errorMessage.value =
+            'Conecta la Wacom STU-430 para usar este botón. Para pruebas sin tableta usa "Probar en Pantalla (Mouse)".'
+          resolve(null)
+          return
+        }
+
+        const fechaActual = getFormattedSpanishDate()
+        const firmanteConDni = `${params.nombre} - DNI: ${params.dni}`
+
+        const capConfig = buildBaseCapConfig()
+        capConfig.source.stu = true
+        capConfig.source.mouse = false
+        capConfig.source.touch = false
+        capConfig.source.pen = false
+
+        const sigObj = createSecureSigObj()
+        sigObj.setExtraData('DNI', params.dni)
+        sigObj.setExtraData('NOMBRE_COMPLETO', params.nombre)
+        sigObj.setExtraData('RAZON_DOCUMENTO', params.razon)
+        sigObj.setExtraData('FECHA_CAPTURA', fechaActual)
+
+        const extraData = new sdk.ExtraData()
+        extraData.set('DNI', params.dni)
+        extraData.set('NOMBRE_COMPLETO', params.nombre)
+        extraData.set('RAZON_DOCUMENTO', params.razon)
+
+        const hash = new sdk.Hash(sdk.HashType.SHA256)
+        hash.add(`${params.nombre}|${params.dni}|${params.razon}`)
+
+        stuDevice = new sdk.STUDevice(pairedDevices[0])
+        await stuDevice.connect(false)
+
+        const dialog = new sdk.StuCaptDialog(stuDevice, capConfig)
+        isCapturing.value = true
+        status.value =
+          'Firme y pulse Aceptar, Borrar o Cancelar con el lápiz en la Wacom STU-430...'
+
+        const finishAndDisconnect = async () => {
+          isCapturing.value = false
+          if (stuDevice?.isConnected()) {
+            await stuDevice.disconnect()
+          }
+        }
+
+        dialog.addEventListener(sdk.EventType.OK, async () => {
+          try {
+            const hasSignature = typeof sigObj.isEmpty === 'function' ? !sigObj.isEmpty() : true
+            if (!hasSignature) {
+              status.value = 'No se detectó ninguna firma capturada.'
+              errorMessage.value = 'Realiza un trazo en la Wacom antes de presionar Aceptar.'
+              await finishAndDisconnect()
+              resolve(null)
+              return
+            }
+//          Incriptado de firmas ------------------------------------------------------------------------------------------------------//
+// Aqui llamo una funcion del sdk para incriptar 
+            const codigoEncriptado = sigObj.getTextData(sdk.TextFormat.BASE64)
+            if (!codigoEncriptado) {
+              errorMessage.value = 'No hay firmas guardadas para encriptar.'
+              await finishAndDisconnect()
+              resolve(null)
+              return
+            }
+
+            const flags =
+              sdk.RenderFlags.RenderOutputBase64.value |
+              sdk.RenderFlags.RenderColor24BPP.value |
+              sdk.RenderFlags.RenderColorAntiAlias.value
+
+            const rawPng = await sigObj.renderBitmap(
+              380,
+              170,
+              'image/png',
+              0.7,
+              '#000000',
+              '#FFFFFF',
+              0,
+              0,
+              flags
+            )
+
+            const pngString = typeof rawPng === 'string' ? rawPng : String(rawPng)
+            const imagenBase64 = pngString.startsWith('data:image')
+              ? pngString
+              : `data:image/png;base64,${pngString}`
+
+            errorMessage.value = null
+            status.value = 'Firma capturada en Wacom STU-430 con éxito'
+            await finishAndDisconnect()
+
+            resolve({
+              uuid: crypto.randomUUID(),
+              nombre_firmante: params.nombre,
+              dni: params.dni,
+              razon: params.razon,
+              fecha_firma: fechaActual,
+              dispositivo_info: `${deviceInfo.value.modelo} (${deviceInfo.value.serial})`,
+              codigo_encriptado: codigoEncriptado,
+              imagen_base64: imagenBase64
+            })
+          } catch (err: any) {
+            await finishAndDisconnect()
+            errorMessage.value = String(err?.message || err || 'Error al procesar la firma STU')
+            resolve(null)
+          }
+        })
+
+        dialog.addEventListener(sdk.EventType.CLEAR, () => {
+          status.value = 'Trazo borrado en Wacom STU-430. Puede volver a firmar...'
+        })
+
+        dialog.addEventListener(sdk.EventType.CANCEL, async () => {
+          status.value = 'Captura en Wacom STU-430 cancelada'
+          await finishAndDisconnect()
+          resolve(null)
+        })
+
+        await dialog.open(
+          sigObj,
+          firmanteConDni,
+          params.razon,
+          extraData,
+          sdk.KeyType.SHA256,
+          hash
+        )
+        dialog.startCapture()
+      } catch (err: any) {
+        console.error('Error en captura STU-430:', err)
+        isCapturing.value = false
+        if (stuDevice?.isConnected()) {
+          await stuDevice.disconnect()
+        }
+        errorMessage.value = err?.message || 'Error al abrir captura en Wacom STU-430'
+        resolve(null)
+      }
+    })
+  }
+
+  // ============================================================================
+  // [SIMULACION_WACOM_INICIO] - 3B. FUNCIÓN EXCLUSIVA PARA MOUSE / SIMULACIÓN
+  // Borrar esta función completa cuando ya no necesites probar sin tableta
+  // ============================================================================
+  const captureWithMouseSimulation = (params: {
+    nombre: string
+    dni: string
+    razon: string
+  }): Promise<CapturedSignaturePayload | null> => {
+    return new Promise(async (resolve) => {
+      try {
+        errorMessage.value = null
+        const fechaActual = getFormattedSpanishDate()
+        const firmanteConDni = `${params.nombre} - DNI: ${params.dni}`
+
+        const capConfig = buildBaseCapConfig()
+        capConfig.source.stu = false
+        capConfig.source.mouse = true
+        capConfig.source.touch = true
+        capConfig.source.pen = true
+
+        const sigObj = createSecureSigObj()
+        sigObj.setExtraData('DNI', params.dni)
+        sigObj.setExtraData('NOMBRE_COMPLETO', params.nombre)
+        sigObj.setExtraData('RAZON_DOCUMENTO', params.razon)
+        sigObj.setExtraData('FECHA_CAPTURA', fechaActual)
+
+        const extraData = new sdk.ExtraData()
+        extraData.set('DNI', params.dni)
+        extraData.set('NOMBRE_COMPLETO', params.nombre)
+        extraData.set('RAZON_DOCUMENTO', params.razon)
+
+        const hash = new sdk.Hash(sdk.HashType.SHA256)
+        hash.add(`${params.nombre}|${params.dni}|${params.razon}`)
+
+        const dialog = new sdk.SigCaptDialog(capConfig)
+        isCapturing.value = true
+        status.value = 'Modo prueba en pantalla: dibuje con el mouse y pulse Aceptar...'
+
+        dialog.addEventListener(sdk.EventType.OK, async () => {
+          try {
+            const hasSignature = typeof sigObj.isEmpty === 'function' ? !sigObj.isEmpty() : true
+            if (!hasSignature) {
+              isCapturing.value = false
+              status.value = 'No se detectó trazo con el mouse.'
+              errorMessage.value = 'Dibuja una firma con el mouse antes de presionar Aceptar.'
+              resolve(null)
+              return
+            }
+
+            const flags =
+              sdk.RenderFlags.RenderOutputBase64.value |
+              sdk.RenderFlags.RenderColor24BPP.value |
+              sdk.RenderFlags.RenderColorAntiAlias.value
+
+            const rawPng = await sigObj.renderBitmap(
+              380,
+              170,
+              'image/png',
+              0.7,
+              '#000000',
+              '#FFFFFF',
+              0,
+              0,
+              flags
+            )
+
+            const pngString = typeof rawPng === 'string' ? rawPng : String(rawPng)
+            const imagenBase64 = pngString.startsWith('data:image')
+              ? pngString
+              : `data:image/png;base64,${pngString}`
+
+            // Genera código Base64 simulado con hash SHA-256 de integridad
+            const simCode = await buildSimulatedEncryptedCode({
+              nombre: params.nombre,
+              dni: params.dni,
+              razon: params.razon,
+              fecha: fechaActual,
+              imagenBase64
+            })
+
+            isCapturing.value = false
+            errorMessage.value = null
+            status.value = 'Firma simulada con mouse capturada con éxito'
+
+            resolve({
+              uuid: crypto.randomUUID(),
+              nombre_firmante: params.nombre,
+              dni: params.dni,
+              razon: params.razon,
+              fecha_firma: fechaActual,
+              dispositivo_info: 'Simulador Pantalla / Mouse',
+              codigo_encriptado: simCode,
+              imagen_base64: imagenBase64
+            })
+          } catch (err: any) {
+            isCapturing.value = false
+            errorMessage.value = String(err?.message || err || 'Error al procesar firma con mouse')
+            resolve(null)
+          }
+        })
+
+        dialog.addEventListener(sdk.EventType.CLEAR, () => {
+          status.value = 'Trazo borrado. Puede volver a dibujar con el mouse...'
+        })
+
+        dialog.addEventListener(sdk.EventType.CANCEL, () => {
+          isCapturing.value = false
+          status.value = 'Prueba en pantalla cancelada'
+          resolve(null)
+        })
+
+        await dialog.open(
+          sigObj,
+          firmanteConDni,
+          params.razon,
+          extraData,
+          sdk.KeyType.SHA256,
+          hash
+        )
+        dialog.startCapture()
+      } catch (err: any) {
+        console.error('Error en prueba con mouse:', err)
+        isCapturing.value = false
+        errorMessage.value = err?.message || 'Error al abrir panel de firma con mouse'
+        resolve(null)
+      }
+    })
+  }
+  // ============================================================================
+  // [SIMULACION_WACOM_FIN]
+  // ============================================================================
+
+  
+  // ============================================================================
+  // [desencriptado_WACOM_real]
+  // ============================================================================
+
+  // 4. Desencriptar el código único de Wacom (o simulación) para extraer Nombre, DNI, Razón e Imagen PNG
+  const decryptSignatureCode = async (
+    encryptedCode: string
+  ): Promise<DecryptedSignatureResult | null> => {
+    if (!sdk || !encryptedCode.trim()) return null
+
+    // [SIMULACION_WACOM_INICIO] - Quitar estas 5 líneas al eliminar la simulación
+    if (encryptedCode.trim().startsWith(SIM_CODE_PREFIX)) {
+      return await tryDecryptSimulatedCode(encryptedCode)
+    }
+    // [SIMULACION_WACOM_FIN]
+
+    try {
+      const sigObj = createSecureSigObj()
+      sigObj.setSigData(encryptedCode.trim())
+
+      const integrity = sigObj.checkIntegrity(sdk.KeyType.SHA256)
+      const isValid = integrity?.value === sdk.IntegrityStatus.OK.value
+
+      const nombre = sigObj.getExtraData('NOMBRE_COMPLETO') || sigObj.getWho() || 'Desconocido'
+      const dni = sigObj.getExtraData('DNI') || 'No registrado'
+      const razon = sigObj.getExtraData('RAZON_DOCUMENTO') || sigObj.getWhy() || 'Sin motivo'
+      const fecha = sigObj.getExtraData('FECHA_CAPTURA') || 'Fecha verificada'
+
+      const flags =
+        sdk.RenderFlags.RenderOutputBase64.value |
+        sdk.RenderFlags.RenderColor24BPP.value |
+        sdk.RenderFlags.RenderColorAntiAlias.value
+
+      const rawPng = sigObj.renderBitmap(
+        380,
+        170,
+        'image/png',
+        0.7,
+        '#000000',
+        '#FFFFFF',
+        0,
+        0,
+        flags
+      )
+      const pngString = typeof rawPng === 'string' ? rawPng : String(rawPng)
+      const imagenBase64 = pngString.startsWith('data:image')
+        ? pngString
+        : `data:image/png;base64,${pngString}`
+
+      return {
+        integro: isValid,
+        nombre,
+        dni,
+        razon,
+        fecha,
+        imagenBase64
+      }
+    } catch (err) {
+      console.error('Error al desencriptar paquete biométrico:', err)
+      return null
+    }
+  }
+
+  return {
+    status,
+    isReady,
+    isCapturing,
+    needsFirstPermission,
+    errorMessage,
+    deviceInfo,
+    initSdk,
+    authorizeFirstTimeUSB,
+    captureWithSTU,
+    captureWithMouseSimulation,
+    decryptSignatureCode
+  }
+}
